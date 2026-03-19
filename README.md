@@ -113,3 +113,5 @@ These workflows are designed to be *good enough to launch real projects quickly*
 ## References used for the 2026 design
 
 The pipeline choices and notes align with current official or primary documentation for Snakemake, MACS3, Salmon, deepTools, ENCODE assay standards, samtools, Picard, bedtools, RSeQC, fastp, MultiQC, preseq, and IDR. See the method notes inside each assay folder for assay-specific references.
+
+`Teaching repository, i.e. these are study materials. Likely will be using Nextflow in the future, anyway.`
