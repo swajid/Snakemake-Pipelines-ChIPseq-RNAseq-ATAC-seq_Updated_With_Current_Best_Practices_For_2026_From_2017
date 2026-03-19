@@ -1,0 +1,20 @@
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - python=3.12
+  - pandas
+  - numpy
+  - fastqc
+  - fastp
+  - bowtie2
+  - samtools
+  - picard
+  - bedtools
+  - macs3
+  - deeptools
+  - phantompeakqualtools
+  - preseq
+  - subread
+  - multiqc

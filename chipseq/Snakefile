@@ -1,0 +1,603 @@
+# -----------------------------------------------------------------------------
+# 2026 rationale (relative to many 2017-era ChIP-seq workflows)
+#
+# - In 2017, many pipelines were considered acceptable once they produced an aligned
+#   BAM, maybe a duplicate-marked BAM, and a MACS2 peak file. That is not a complete
+#   ChIP-seq analysis by 2026 standards; it is the beginning of one.
+# - Modern ChIP-seq has to defend its signal. That means blacklist filtering, library
+#   complexity, cross-correlation, normalized tracks, pooled replicate handling, and
+#   explicit reproducibility checks instead of informal optimism about whether peaks
+#   "look right" in a genome browser.
+# - We use MACS3 and preserve paired-end fragment semantics with `-f BAMPE` whenever
+#   libraries are paired-end. Older practice sometimes passed PE BAMs as plain `BAM`,
+#   which quietly threw away fragment logic and treated the data more like single-end
+#   tag evidence. That is not a detail; it changes what evidence is being modeled.
+# - We include pooled peaks, consensus regions, and count matrices because a serious
+#   workflow should carry ChIP-seq into reproducible differential occupancy/binding
+#   analysis, not strand the user at a folder of BED files.
+# - We also use current Snakemake execution conventions. Deprecated flags from older
+#   tutorials are replaced by explicit software deployment methods such as conda and
+#   apptainer.
+# -----------------------------------------------------------------------------
+
+import os
+from pathlib import Path
+
+import pandas as pd
+
+configfile: "config.yaml"
+shell.executable("/bin/bash")
+
+SAMPLES = pd.read_table(config["samples"]).fillna("")
+REQUIRED = {"sample", "condition", "replicate", "fastq_1", "fastq_2", "control", "peak_mode"}
+missing = REQUIRED.difference(SAMPLES.columns)
+if missing:
+    raise ValueError(f"Missing required columns in {config['samples']}: {sorted(missing)}")
+
+if "peak_mode" in SAMPLES.columns:
+    SAMPLES["peak_mode"] = SAMPLES["peak_mode"].replace("", config["defaults"]["peak_mode"])
+
+SAMPLES = SAMPLES.set_index("sample", drop=False)
+ALL_SAMPLES = list(SAMPLES.index)
+CONDITIONS = sorted(SAMPLES["condition"].unique())
+
+CONDITION_TO_SAMPLES = {
+    cond: SAMPLES.loc[SAMPLES["condition"] == cond, "sample"].tolist()
+    for cond in CONDITIONS
+}
+
+# Prevent conditions from mixing SE and PE libraries because fragment-aware peak
+# calling decisions should be consistent within a biological group.
+# This is a deliberate refusal to be permissive: mixing layouts inside a condition
+# makes reproducibility harder to interpret and undermines pooled/replicate logic.
+for cond, reps in CONDITION_TO_SAMPLES.items():
+    pe_flags = (SAMPLES.loc[reps, "fastq_2"] != "").tolist()
+    if len(set(pe_flags)) > 1:
+        raise ValueError(
+            f"Condition '{cond}' mixes single-end and paired-end ChIP-seq libraries. "
+            "Keep library layout consistent within a condition."
+        )
+
+IDR_CONDITIONS = [
+    cond for cond, reps in CONDITION_TO_SAMPLES.items()
+    if len(reps) >= 2 and (SAMPLES.loc[reps, "peak_mode"] == "narrow").all()
+]
+
+CONTRASTS = pd.read_table(config["contrasts"]).fillna("")
+ALL_CONTRASTS = CONTRASTS["contrast"].tolist() if len(CONTRASTS) else []
+
+def fq1(wc):
+    return SAMPLES.loc[wc.sample, "fastq_1"]
+
+def fq2(wc):
+    fq = SAMPLES.loc[wc.sample, "fastq_2"]
+    return fq if fq else None
+
+def peak_mode_sample(sample):
+    return SAMPLES.loc[sample, "peak_mode"]
+
+def peak_mode_condition(condition):
+    reps = CONDITION_TO_SAMPLES[condition]
+    return SAMPLES.loc[reps[0], "peak_mode"]
+
+def peak_format_sample(sample):
+    return "BAMPE" if SAMPLES.loc[sample, "fastq_2"] else "BAM"
+
+def peak_format_condition(condition):
+    reps = CONDITION_TO_SAMPLES[condition]
+    return "BAMPE" if (SAMPLES.loc[reps, "fastq_2"] != "").all() else "BAM"
+
+def control_bam(sample):
+    ctl = SAMPLES.loc[sample, "control"]
+    if ctl and ctl in SAMPLES.index:
+        return f"results/bam/{ctl}.filtered.bam"
+    return None
+
+rule all:
+    input:
+        expand("results/qc/fastqc_raw/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastqc_trimmed/{sample}", sample=ALL_SAMPLES),
+        expand("results/bam/{sample}.filtered.bam", sample=ALL_SAMPLES),
+        expand("results/bam/{sample}.filtered.bam.bai", sample=ALL_SAMPLES),
+        expand("results/signal/{sample}.bw", sample=ALL_SAMPLES),
+        expand("results/qc/crosscorr/{sample}.crosscorr.qc.tsv", sample=ALL_SAMPLES),
+        expand("results/peaks/{sample}/{sample}.peaks.bed", sample=ALL_SAMPLES),
+        expand("results/peaks_pooled/{condition}/{condition}.pooled.peaks.bed", condition=CONDITIONS),
+        expand("results/idr/{condition}.idr.txt", condition=IDR_CONDITIONS),
+        "results/consensus/all_conditions.consensus.bed",
+        "results/consensus/all_conditions.consensus.saf",
+        "results/counts/consensus_peaks.featureCounts.txt",
+        "results/qc/fingerprint/all_samples.pdf",
+        "results/multiqc/multiqc_report.html",
+        expand("results/deseq2/{contrast}.results.tsv", contrast=ALL_CONTRASTS),
+        expand("results/deseq2/{contrast}.lfcshrink.tsv", contrast=ALL_CONTRASTS)
+
+rule fastqc_raw:
+    input:
+        r1=fq1,
+        r2=fq2
+    output:
+        directory("results/qc/fastqc_raw/{sample}")
+    log:
+        "logs/fastqc_raw/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["fastqc_threads"]
+    shell:
+        """
+        mkdir -p {output}
+        if [[ -n "{input.r2}" && "{input.r2}" != "None" ]]; then
+            fastqc -t {threads} -o {output} {input.r1} {input.r2} > {log} 2>&1
+        else
+            fastqc -t {threads} -o {output} {input.r1} > {log} 2>&1
+        fi
+        """
+
+# Read trimming is modernized here for the same reason as in the other assays:
+# 2017-era chains of separate trimmers and QC tools worked, but they created more
+# moving parts than insight. fastp gives one pass, one log trail, and clean MultiQC.
+rule fastp:
+    input:
+        r1=fq1,
+        r2=fq2
+    output:
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2=temp("results/trimmed/{sample}_R2.fastq.gz"),
+        html="results/qc/fastp/{sample}.html",
+        json="results/qc/fastp/{sample}.json"
+    log:
+        "logs/fastp/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["fastp_threads"]
+    params:
+        detect_adapter=config["fastp"]["detect_adapter_for_pe"],
+        trim_poly_g=config["fastp"]["trim_poly_g"],
+        trim_poly_x=config["fastp"]["trim_poly_x"]
+    shell:
+        """
+        mkdir -p results/trimmed results/qc/fastp logs/fastp
+        if [[ -n "{input.r2}" && "{input.r2}" != "None" ]]; then
+            fastp               --in1 {input.r1}               --in2 {input.r2}               --out1 {output.r1}               --out2 {output.r2}               --thread {threads}               --qualified_quality_phred {config[fastp][qualified_quality_phred]}               --length_required {config[fastp][length_required]}               {("--detect_adapter_for_pe" if params.detect_adapter else "")}               {("--trim_poly_g" if params.trim_poly_g else "")}               {("--trim_poly_x" if params.trim_poly_x else "")}               --html {output.html}               --json {output.json} > {log} 2>&1
+        else
+            fastp               --in1 {input.r1}               --out1 {output.r1}               --thread {threads}               --qualified_quality_phred {config[fastp][qualified_quality_phred]}               --length_required {config[fastp][length_required]}               {("--trim_poly_g" if params.trim_poly_g else "")}               {("--trim_poly_x" if params.trim_poly_x else "")}               --html {output.html}               --json {output.json} > {log} 2>&1
+            rm -f {output.r2}
+        fi
+        """
+
+rule fastqc_trimmed:
+    input:
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2="results/trimmed/{sample}_R2.fastq.gz"
+    output:
+        directory("results/qc/fastqc_trimmed/{sample}")
+    log:
+        "logs/fastqc_trimmed/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["fastqc_threads"]
+    shell:
+        """
+        mkdir -p {output}
+        if [[ -s "{input.r2}" ]]; then
+            fastqc -t {threads} -o {output} {input.r1} {input.r2} > {log} 2>&1
+        else
+            fastqc -t {threads} -o {output} {input.r1} > {log} 2>&1
+        fi
+        """
+
+rule align_sort:
+    input:
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2="results/trimmed/{sample}_R2.fastq.gz"
+    output:
+        bam=temp("results/bam/{sample}.sorted.bam")
+    log:
+        "logs/align/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["align_threads"]
+    params:
+        idx=config["reference"]["bowtie2_index"],
+        extra=config["alignment"]["extra"]
+    shell:
+        """
+        mkdir -p results/bam logs/align
+        if [[ -s "{input.r2}" ]]; then
+            bowtie2 -x {params.idx} -1 {input.r1} -2 {input.r2} {params.extra} -p {threads} 2> {log}               | samtools sort -@ {threads} -o {output.bam}
+        else
+            bowtie2 -x {params.idx} -U {input.r1} {params.extra} -p {threads} 2> {log}               | samtools sort -@ {threads} -o {output.bam}
+        fi
+        samtools index {output.bam}
+        """
+
+rule mark_duplicates:
+    input:
+        bam="results/bam/{sample}.sorted.bam"
+    output:
+        bam=temp("results/bam/{sample}.markdup.bam"),
+        bai=temp("results/bam/{sample}.markdup.bam.bai"),
+        metrics="results/qc/duplication/{sample}.markdup.metrics.txt"
+    log:
+        "logs/markdup/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    params:
+        mem=config["resources"]["markdup_mem_mb"]
+    shell:
+        """
+        mkdir -p results/qc/duplication logs/markdup
+        picard -Xmx{params.mem}m MarkDuplicates           I={input.bam}           O={output.bam}           M={output.metrics}           CREATE_INDEX=true           VALIDATION_STRINGENCY=SILENT > {log} 2>&1
+        """
+
+# Remove low-quality / unwanted alignments before any signal or peak work.
+# 2017 note: blacklist filtering was often an afterthought, if it happened at all.
+# 2026 choice: filtering is upstream, not decorative. Artifact-rich loci, low-MAPQ
+# alignments, and optional chrM signal can otherwise contaminate both enrichment
+# metrics and downstream interpretation before peak calling even begins.
+rule filter_bam:
+    input:
+        bam="results/bam/{sample}.markdup.bam",
+        blacklist=config["reference"]["blacklist_bed"]
+    output:
+        bam="results/bam/{sample}.filtered.bam",
+        bai="results/bam/{sample}.filtered.bam.bai"
+    log:
+        "logs/filter/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["sort_threads"]
+    params:
+        mapq=config["filters"]["mapq"],
+        chrM_name=config["filters"]["chrM_name"],
+        remove_chrM=config["filters"]["remove_chrM"]
+    shell:
+        """
+        mkdir -p logs/filter
+        if [[ "{params.remove_chrM}" == "True" ]]; then
+            samtools view -h -q {params.mapq} -F 1804 {input.bam}               | awk 'BEGIN{{OFS="\t"}} /^@/ || $3 != "{params.chrM_name}"'               | samtools view -b -               | bedtools intersect -v -abam stdin -b {input.blacklist}               | samtools sort -@ {threads} -o {output.bam} > {log} 2>&1
+        else
+            samtools view -b -q {params.mapq} -F 1804 {input.bam}               | bedtools intersect -v -abam stdin -b {input.blacklist}               | samtools sort -@ {threads} -o {output.bam} > {log} 2>&1
+        fi
+        samtools index {output.bam}
+        """
+
+rule samtools_qc:
+    input:
+        bam="results/bam/{sample}.filtered.bam"
+    output:
+        flagstat="results/qc/samtools/{sample}.flagstat.txt",
+        idxstats="results/qc/samtools/{sample}.idxstats.txt",
+        stats="results/qc/samtools/{sample}.stats.txt"
+    log:
+        "logs/samtools_qc/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/qc/samtools logs/samtools_qc
+        samtools flagstat {input.bam} > {output.flagstat} 2>> {log}
+        samtools idxstats {input.bam} > {output.idxstats} 2>> {log}
+        samtools stats {input.bam} > {output.stats} 2>> {log}
+        """
+
+rule preseq_lc_extrap:
+    input:
+        bam="results/bam/{sample}.filtered.bam"
+    output:
+        txt="results/qc/preseq/{sample}.lc_extrap.txt"
+    log:
+        "logs/preseq/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/qc/preseq logs/preseq
+        preseq lc_extrap -B -P -o {output.txt} {input.bam} > {log} 2>&1
+        """
+
+rule tagalign:
+    input:
+        bam="results/bam/{sample}.filtered.bam"
+    output:
+        ta="results/intermediate/tagalign/{sample}.tagAlign.gz"
+    log:
+        "logs/tagalign/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/intermediate/tagalign logs/tagalign
+        bedtools bamtobed -i {input.bam} | gzip -c > {output.ta} 2> {log}
+        """
+
+rule cross_correlation:
+    input:
+        ta="results/intermediate/tagalign/{sample}.tagAlign.gz"
+    output:
+        qc="results/qc/crosscorr/{sample}.crosscorr.qc.tsv",
+        plot="results/qc/crosscorr/{sample}.crosscorr.pdf"
+    log:
+        "logs/crosscorr/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/qc/crosscorr logs/crosscorr
+        run_spp.R -c={input.ta} -savp={output.plot} -out={output.qc} > {log} 2>&1
+        """
+
+# Produce normalized browser tracks.
+# 2017 note: raw or lightly normalized tracks were often accepted for eyeballing.
+# 2026 choice: normalization is treated as part of interpretation, not cosmetics.
+# RPGC-capable tracks are preferable when cross-sample comparison matters because a
+# browser snapshot should not silently reward whoever sequenced deeper.
+rule bigwig:
+    input:
+        bam="results/bam/{sample}.filtered.bam"
+    output:
+        bw="results/signal/{sample}.bw"
+    log:
+        "logs/bamcoverage/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["bamcoverage_threads"]
+    params:
+        bin_size=config["signal"]["bin_size"],
+        norm=config["signal"]["normalization"],
+        eff=config["reference"]["effective_genome_size"],
+        ign=config["signal"]["ignore_for_normalization"]
+    shell:
+        """
+        mkdir -p results/signal logs/bamcoverage
+        if [[ "{params.norm}" == "RPGC" ]]; then
+            bamCoverage               -b {input.bam}               -o {output.bw}               --binSize {params.bin_size}               --normalizeUsing RPGC               --effectiveGenomeSize {params.eff}               --ignoreForNormalization {params.ign}               -p {threads} > {log} 2>&1
+        else
+            bamCoverage               -b {input.bam}               -o {output.bw}               --binSize {params.bin_size}               --normalizeUsing CPM               -p {threads} > {log} 2>&1
+        fi
+        """
+
+# Peak calling for each replicate.
+# 2017 note: a single MACS peak file was often treated as the deliverable.
+# 2026 choice: replicate-level peaks are necessary, but not sufficient. We call with
+# MACS3, preserve PE fragments when available, and keep narrow vs broad behavior
+# explicit because transcription-factor puncta and broad chromatin domains are not
+# the same statistical object and should not be processed like they are.
+rule call_peaks:
+    input:
+        bam="results/bam/{sample}.filtered.bam"
+    output:
+        bed="results/peaks/{sample}/{sample}.peaks.bed",
+        xls="results/peaks/{sample}/{sample}.peaks.xls"
+    log:
+        "logs/macs3/{sample}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["peak_threads"]
+    params:
+        mode=lambda wc: peak_mode_sample(wc.sample),
+        fmt=lambda wc: peak_format_sample(wc.sample),
+        gsize=config["peakcalling"]["genome_size"],
+        qval=config["peakcalling"]["qvalue"],
+        broad_cutoff=config["peakcalling"]["broad_cutoff"],
+        keep_dup=config["peakcalling"]["keep_dup"]
+    run:
+        outdir = Path(f"results/peaks/{wildcards.sample}")
+        outdir.mkdir(parents=True, exist_ok=True)
+        ctl = control_bam(wildcards.sample)
+        ctl_part = f"-c {ctl}" if ctl else ""
+        # 2017 note: many PE ChIP-seq pipelines still invoked MACS with `-f BAM`.
+        # 2026 choice: use BAMPE when reads are paired so MACS3 models real fragment
+        # extents. Passing PE alignments as plain BAM is not an innocent shortcut;
+        # it changes the evidence model and can blur what paired-end data bought you.
+        if params.mode == "narrow":
+            shell(
+                """
+                macs3 callpeak                   -t {input.bam}                   {ctl_part}                   -f {params.fmt}                   -g {params.gsize}                   -n {wildcards.sample}                   --outdir {outdir}                   -B                   -q {params.qval}                   --keep-dup {params.keep_dup} > {log} 2>&1
+                cp {outdir}/{wildcards.sample}_peaks.narrowPeak {output.bed}
+                cp {outdir}/{wildcards.sample}_peaks.xls {output.xls}
+                """
+            )
+        else:
+            shell(
+                """
+                macs3 callpeak                   -t {input.bam}                   {ctl_part}                   -f {params.fmt}                   -g {params.gsize}                   -n {wildcards.sample}                   --outdir {outdir}                   -B                   --broad                   --broad-cutoff {params.broad_cutoff}                   --keep-dup {params.keep_dup} > {log} 2>&1
+                cp {outdir}/{wildcards.sample}_peaks.broadPeak {output.bed}
+                cp {outdir}/{wildcards.sample}_peaks.xls {output.xls}
+                """
+            )
+
+rule pool_condition_bams:
+    input:
+        lambda wc: expand("results/bam/{sample}.filtered.bam", sample=CONDITION_TO_SAMPLES[wc.condition])
+    output:
+        bam="results/pooled_bam/{condition}.filtered.bam",
+        bai="results/pooled_bam/{condition}.filtered.bam.bai"
+    log:
+        "logs/pool_bam/{condition}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["sort_threads"]
+    shell:
+        """
+        mkdir -p results/pooled_bam logs/pool_bam
+        samtools merge -f -@ {threads} {output.bam} {input} > {log} 2>&1
+        samtools index {output.bam}
+        """
+
+# Pooled replicate peak calling.
+# 2026 choice: pooled peaks are not busywork. They stabilize the condition-level
+# representation, support consensus construction, and provide the `peak-list` anchor
+# for IDR instead of leaving concordance to ad hoc overlap heuristics.
+rule call_peaks_pooled:
+    input:
+        bam="results/pooled_bam/{condition}.filtered.bam"
+    output:
+        bed="results/peaks_pooled/{condition}/{condition}.pooled.peaks.bed",
+        xls="results/peaks_pooled/{condition}/{condition}.pooled.peaks.xls"
+    log:
+        "logs/macs3_pooled/{condition}.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["peak_threads"]
+    params:
+        mode=lambda wc: peak_mode_condition(wc.condition),
+        fmt=lambda wc: peak_format_condition(wc.condition),
+        gsize=config["peakcalling"]["genome_size"],
+        qval=config["peakcalling"]["qvalue"],
+        broad_cutoff=config["peakcalling"]["broad_cutoff"],
+        keep_dup=config["peakcalling"]["keep_dup"]
+    run:
+        outdir = Path(f"results/peaks_pooled/{wildcards.condition}")
+        outdir.mkdir(parents=True, exist_ok=True)
+        if params.mode == "narrow":
+            shell(
+                """
+                macs3 callpeak                   -t {input.bam}                   -f {params.fmt}                   -g {params.gsize}                   -n {wildcards.condition}.pooled                   --outdir {outdir}                   -B                   -q {params.qval}                   --keep-dup {params.keep_dup} > {log} 2>&1
+                cp {outdir}/{wildcards.condition}.pooled_peaks.narrowPeak {output.bed}
+                cp {outdir}/{wildcards.condition}.pooled_peaks.xls {output.xls}
+                """
+            )
+        else:
+            shell(
+                """
+                macs3 callpeak                   -t {input.bam}                   -f {params.fmt}                   -g {params.gsize}                   -n {wildcards.condition}.pooled                   --outdir {outdir}                   -B                   --broad                   --broad-cutoff {params.broad_cutoff}                   --keep-dup {params.keep_dup} > {log} 2>&1
+                cp {outdir}/{wildcards.condition}.pooled_peaks.broadPeak {output.bed}
+                cp {outdir}/{wildcards.condition}.pooled_peaks.xls {output.xls}
+                """
+            )
+
+# IDR is limited to narrow-peak conditions because that is the intended use case.
+# 2017 note: replicate concordance was often judged informally, sometimes by little
+# more than whether the tracks looked similar enough to comfort the analyst.
+# 2026 choice: formal reproducibility assessment belongs in the workflow whenever
+# the design supports it, so decisions are anchored in concordance metrics rather
+# than in wishful browser interpretation.
+rule idr:
+    input:
+        rep1=lambda wc: f"results/peaks/{CONDITION_TO_SAMPLES[wc.condition][0]}/{CONDITION_TO_SAMPLES[wc.condition][0]}.peaks.bed",
+        rep2=lambda wc: f"results/peaks/{CONDITION_TO_SAMPLES[wc.condition][1]}/{CONDITION_TO_SAMPLES[wc.condition][1]}.peaks.bed",
+        pooled=lambda wc: f"results/peaks_pooled/{wc.condition}/{wc.condition}.pooled.peaks.bed"
+    output:
+        txt="results/idr/{condition}.idr.txt"
+    log:
+        "logs/idr/{condition}.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/idr logs/idr
+        idr           --samples {input.rep1} {input.rep2}           --peak-list {input.pooled}           --input-file-type narrowPeak           --rank p.value           --output-file {output.txt}           --plot > {log} 2>&1
+        """
+
+# Merge pooled condition peaks into a consensus atlas for counting.
+# 2026 choice: this is the bridge from discovery to statistics. Without a consensus
+# region set, ChIP-seq too often stops at descriptive peak catalogs; with one, the
+# assay becomes countable, comparable, and differential-binding ready.
+rule consensus_peaks:
+    input:
+        expand("results/peaks_pooled/{condition}/{condition}.pooled.peaks.bed", condition=CONDITIONS)
+    output:
+        bed="results/consensus/all_conditions.consensus.bed"
+    log:
+        "logs/consensus/merge.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/consensus logs/consensus
+        cat {input}           | sort -k1,1 -k2,2n           | bedtools merge -i - > {output.bed} 2> {log}
+        """
+
+rule consensus_saf:
+    input:
+        "results/consensus/all_conditions.consensus.bed"
+    output:
+        "results/consensus/all_conditions.consensus.saf"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        python scripts/bed_to_saf.py {input} {output} consensus_peak
+        """
+
+rule featurecounts_consensus:
+    input:
+        saf="results/consensus/all_conditions.consensus.saf",
+        bams=expand("results/bam/{sample}.filtered.bam", sample=ALL_SAMPLES)
+    output:
+        "results/counts/consensus_peaks.featureCounts.txt"
+    log:
+        "logs/featurecounts/consensus.log"
+    conda:
+        "envs/core.yaml"
+    threads: config["resources"]["featurecounts_threads"]
+    shell:
+        """
+        mkdir -p results/counts logs/featurecounts
+        featureCounts           -T {threads}           -F SAF           -a {input.saf}           -o {output}           {input.bams} > {log} 2>&1
+        """
+
+rule deseq2:
+    input:
+        counts="results/counts/consensus_peaks.featureCounts.txt",
+        samples=config["samples"],
+        contrasts=config["contrasts"]
+    output:
+        expand("results/deseq2/{contrast}.results.tsv", contrast=ALL_CONTRASTS),
+        expand("results/deseq2/{contrast}.lfcshrink.tsv", contrast=ALL_CONTRASTS)
+    log:
+        "logs/deseq2/chipseq.log"
+    conda:
+        "envs/r.yaml"
+    shell:
+        """
+        mkdir -p results/deseq2 logs/deseq2
+        Rscript scripts/run_deseq2_counts.R {input.counts} {input.samples} {input.contrasts} results/deseq2 > {log} 2>&1
+        """
+
+rule fingerprint:
+    input:
+        expand("results/bam/{sample}.filtered.bam", sample=ALL_SAMPLES)
+    output:
+        pdf="results/qc/fingerprint/all_samples.pdf",
+        raw="results/qc/fingerprint/all_samples.raw_counts.tab"
+    log:
+        "logs/fingerprint/all_samples.log"
+    conda:
+        "envs/core.yaml"
+    threads: 8
+    params:
+        labels=" ".join(ALL_SAMPLES)
+    shell:
+        """
+        mkdir -p results/qc/fingerprint logs/fingerprint
+        plotFingerprint           -b {input}           --labels {params.labels}           --plotFile {output.pdf}           --outRawCounts {output.raw}           -p {threads} > {log} 2>&1
+        """
+
+# Aggregate QC in one report.
+# 2026 choice: MultiQC is required, not optional, because production ChIP-seq review
+# should expose duplication, complexity, mapping, cross-correlation, and enrichment
+# together before anyone starts declaring victory from a handful of attractive peaks.
+rule multiqc:
+    input:
+        expand("results/qc/fastqc_raw/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastqc_trimmed/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastp/{sample}.json", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.flagstat.txt", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.idxstats.txt", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.stats.txt", sample=ALL_SAMPLES),
+        expand("results/qc/crosscorr/{sample}.crosscorr.qc.tsv", sample=ALL_SAMPLES),
+        expand("results/qc/duplication/{sample}.markdup.metrics.txt", sample=ALL_SAMPLES),
+        expand("results/qc/preseq/{sample}.lc_extrap.txt", sample=ALL_SAMPLES)
+    output:
+        "results/multiqc/multiqc_report.html"
+    log:
+        "logs/multiqc/chipseq.log"
+    conda:
+        "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/multiqc logs/multiqc
+        multiqc . -o results/multiqc > {log} 2>&1
+        """

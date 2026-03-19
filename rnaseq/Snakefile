@@ -1,0 +1,425 @@
+# -----------------------------------------------------------------------------
+# 2026 rationale (relative to many 2017-era bulk RNA-seq workflows)
+#
+# - In 2017, a respectable bulk RNA-seq workflow often meant: trim reads, align to
+#   the genome, count overlaps per gene, run DE, and call it finished. That was a
+#   reasonable default for its moment, but it is no longer the strongest general
+#   default for routine bulk RNA-seq quantification.
+# - The big change is that transcript-aware quantification matured. Salmon selective
+#   alignment on a decoy-aware gentrome is now a first-class abundance-estimation
+#   path, not an experimental side branch. It reduces avoidable transcriptome-only
+#   misassignment and keeps isoform structure in play before gene summarization.
+# - We still keep STAR on purpose. In 2026, throwing away genome alignment entirely
+#   is usually too dogmatic: splice-aware BAMs remain valuable for junction review,
+#   strandedness checks, gene-body coverage, TIN, browser tracks, and alignment-side
+#   sanity checks whenever quantification and biology disagree.
+# - We use fastp because maintaining a museum exhibit of separate adapter trimming,
+#   polyG cleanup, and QC handoffs is rarely an improvement. One modern pass yields
+#   trimmed FASTQs plus JSON/HTML outputs that aggregate cleanly in MultiQC.
+# - We use tximport because gene-level inference should inherit transcript-level and
+#   length-aware information when the upstream quantifier provides it. A plain exon-
+#   overlap count matrix is still useful, but it is no longer the only matrix that
+#   deserves institutional respect.
+# - We also adopt current Snakemake execution conventions. Old tutorial muscle memory
+#   around `--use-conda` / `--use-singularity` should be retired in favor of modern
+#   software deployment methods such as `--software-deployment-method conda` and/or
+#   `apptainer`.
+# -----------------------------------------------------------------------------
+
+import pandas as pd
+
+configfile: "config.yaml"
+shell.executable("/bin/bash")
+
+SAMPLES = pd.read_table(config["samples"]).fillna("")
+REQUIRED = {"sample", "condition", "replicate", "fastq_1", "fastq_2"}
+missing = REQUIRED.difference(SAMPLES.columns)
+if missing:
+    raise ValueError(f"Missing required columns in {config['samples']}: {sorted(missing)}")
+
+SAMPLES = SAMPLES.set_index("sample", drop=False)
+ALL_SAMPLES = list(SAMPLES.index)
+
+CONTRASTS = pd.read_table(config["contrasts"]).fillna("")
+ALL_CONTRASTS = CONTRASTS["contrast"].tolist() if len(CONTRASTS) else []
+
+def fq1(wc):
+    return SAMPLES.loc[wc.sample, "fastq_1"]
+
+def fq2(wc):
+    fq = SAMPLES.loc[wc.sample, "fastq_2"]
+    return fq if fq else None
+
+rule all:
+    input:
+        expand("results/qc/fastqc_raw/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastqc_trimmed/{sample}", sample=ALL_SAMPLES),
+        "results/reference/gentrome.fa",
+        "results/reference/decoys.txt",
+        "results/reference/salmon_index/versionInfo.json",
+        expand("results/salmon/{sample}/quant.sf", sample=ALL_SAMPLES),
+        "results/reference/star_index/SA",
+        expand("results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", sample=ALL_SAMPLES),
+        expand("results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam.bai", sample=ALL_SAMPLES),
+        expand("results/signal/{sample}.bw", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.infer_experiment.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.read_distribution.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.geneBodyCoverage.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.junction_annotation.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.junction_saturation.r", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.tin.xls", sample=ALL_SAMPLES),
+        "results/featurecounts/gene_counts.txt",
+        "results/tximport/transcript_counts.tsv",
+        "results/tximport/transcript_tpm.tsv",
+        "results/tximport/gene_counts.tsv",
+        "results/tximport/gene_tpm.tsv",
+        "results/multiqc/multiqc_report.html",
+        expand("results/deseq2/{contrast}.results.tsv", contrast=ALL_CONTRASTS),
+        expand("results/deseq2/{contrast}.lfcshrink.tsv", contrast=ALL_CONTRASTS)
+
+rule fastqc_raw:
+    input: r1=fq1, r2=fq2
+    output: directory("results/qc/fastqc_raw/{sample}")
+    log: "logs/fastqc_raw/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["fastqc_threads"]
+    shell:
+        """
+        mkdir -p {output}
+        if [[ -n "{input.r2}" && "{input.r2}" != "None" ]]; then
+            fastqc -t {threads} -o {output} {input.r1} {input.r2} > {log} 2>&1
+        else
+            fastqc -t {threads} -o {output} {input.r1} > {log} 2>&1
+        fi
+        """
+
+# Read trimming is now expected to be consolidated and auditable.
+# 2017 note: many labs chained together separate adapter trimming and QC steps.
+# 2026 choice: one fastp pass produces cleaned reads plus machine-readable QC, which
+# is easier to review and less fragile than maintaining several ad hoc utilities.
+rule fastp:
+    input: r1=fq1, r2=fq2
+    output:
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2=temp("results/trimmed/{sample}_R2.fastq.gz"),
+        html="results/qc/fastp/{sample}.html",
+        json="results/qc/fastp/{sample}.json"
+    log: "logs/fastp/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["fastp_threads"]
+    params:
+        detect_adapter=config["fastp"]["detect_adapter_for_pe"],
+        trim_poly_g=config["fastp"]["trim_poly_g"]
+    shell:
+        """
+        mkdir -p results/trimmed results/qc/fastp logs/fastp
+        if [[ -n "{input.r2}" && "{input.r2}" != "None" ]]; then
+            fastp               --in1 {input.r1}               --in2 {input.r2}               --out1 {output.r1}               --out2 {output.r2}               --thread {threads}               --qualified_quality_phred {config[fastp][qualified_quality_phred]}               --length_required {config[fastp][length_required]}               {("--detect_adapter_for_pe" if params.detect_adapter else "")}               {("--trim_poly_g" if params.trim_poly_g else "")}               --html {output.html}               --json {output.json} > {log} 2>&1
+        else
+            fastp               --in1 {input.r1}               --out1 {output.r1}               --thread {threads}               --qualified_quality_phred {config[fastp][qualified_quality_phred]}               --length_required {config[fastp][length_required]}               {("--trim_poly_g" if params.trim_poly_g else "")}               --html {output.html}               --json {output.json} > {log} 2>&1
+            rm -f {output.r2}
+        fi
+        """
+
+rule fastqc_trimmed:
+    input: r1="results/trimmed/{sample}_R1.fastq.gz", r2="results/trimmed/{sample}_R2.fastq.gz"
+    output: directory("results/qc/fastqc_trimmed/{sample}")
+    log: "logs/fastqc_trimmed/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["fastqc_threads"]
+    shell:
+        """
+        mkdir -p {output}
+        if [[ -s "{input.r2}" ]]; then
+            fastqc -t {threads} -o {output} {input.r1} {input.r2} > {log} 2>&1
+        else
+            fastqc -t {threads} -o {output} {input.r1} > {log} 2>&1
+        fi
+        """
+
+# Build a decoy-aware gentrome for Salmon.
+# 2017 note: transcriptome-only indexes were common because they were simple.
+# 2026 choice: that simplicity comes with a cost when genome-derived reads resemble
+# annotated transcripts. Decoys are added here so Salmon has somewhere honest to put
+# ambiguous evidence instead of overconfidently inflating annotated abundance.
+rule gentrome:
+    input:
+        tx=config["reference"]["salmon_transcript_fasta"],
+        genome=config["reference"]["genome_fasta"]
+    output:
+        gentrome="results/reference/gentrome.fa",
+        decoys="results/reference/decoys.txt"
+    log: "logs/reference/gentrome.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/reference logs/reference
+        cat {input.tx} {input.genome} > {output.gentrome}
+        grep '^>' {input.genome} | sed 's/^>//' | cut -d ' ' -f1 > {output.decoys}
+        """
+
+rule salmon_index:
+    input:
+        gentrome="results/reference/gentrome.fa",
+        decoys="results/reference/decoys.txt"
+    output: "results/reference/salmon_index/versionInfo.json"
+    log: "logs/reference/salmon_index.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["salmon_threads"]
+    shell:
+        """
+        mkdir -p results/reference/salmon_index logs/reference
+        salmon index           -t {input.gentrome}           -d {input.decoys}           -i results/reference/salmon_index           -p {threads} > {log} 2>&1
+        """
+
+# Primary abundance estimation branch.
+# 2017 note: lightweight quantification existed, but many groups still treated it as
+# secondary to genome alignment and exon counting.
+# 2026 choice: selective alignment with `--validateMappings` is a serious default,
+# not a shortcut. It is the branch we trust first for routine abundance estimates,
+# while alignment remains below as orthogonal evidence rather than the sole judge.
+rule salmon_quant:
+    input:
+        idx="results/reference/salmon_index/versionInfo.json",
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2="results/trimmed/{sample}_R2.fastq.gz"
+    output: "results/salmon/{sample}/quant.sf"
+    log: "logs/salmon/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["salmon_threads"]
+    shell:
+        """
+        mkdir -p results/salmon/{wildcards.sample} logs/salmon
+        if [[ -s "{input.r2}" ]]; then
+            salmon quant               -i results/reference/salmon_index               -l A               -1 {input.r1}               -2 {input.r2}               --validateMappings               -p {threads}               -o results/salmon/{wildcards.sample} > {log} 2>&1
+        else
+            salmon quant               -i results/reference/salmon_index               -l A               -r {input.r1}               --validateMappings               -p {threads}               -o results/salmon/{wildcards.sample} > {log} 2>&1
+        fi
+        """
+
+rule star_index:
+    input:
+        fasta=config["reference"]["genome_fasta"],
+        gtf=config["reference"]["gtf"]
+    output: "results/reference/star_index/SA"
+    log: "logs/reference/star_index.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["star_threads"]
+    params: overhang=config["star"]["sjdb_overhang"]
+    shell:
+        """
+        mkdir -p results/reference/star_index logs/reference
+        STAR           --runThreadN {threads}           --runMode genomeGenerate           --genomeDir results/reference/star_index           --genomeFastaFiles {input.fasta}           --sjdbGTFfile {input.gtf}           --sjdbOverhang {params.overhang} > {log} 2>&1
+        """
+
+# Secondary genome-alignment branch kept on purpose.
+# 2017 note: many workflows stopped here and treated alignment-derived counts as the
+# one authoritative matrix.
+# 2026 choice: STAR is retained because a quantification-first workflow still needs
+# splice-aware BAMs for diagnosis, visualization, and edge cases. The point is not to
+# worship alignment less; it is to stop forcing alignment to do every job by itself.
+rule star_align:
+    input:
+        idx="results/reference/star_index/SA",
+        r1="results/trimmed/{sample}_R1.fastq.gz",
+        r2="results/trimmed/{sample}_R2.fastq.gz"
+    output:
+        bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam",
+        bai="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam.bai"
+    log: "logs/star/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["star_threads"]
+    params: extra=config["star"]["extra"]
+    shell:
+        """
+        mkdir -p results/star/{wildcards.sample} logs/star
+        if [[ -s "{input.r2}" ]]; then
+            STAR               --genomeDir results/reference/star_index               --readFilesIn {input.r1} {input.r2}               --readFilesCommand zcat               --runThreadN {threads}               --outSAMtype BAM SortedByCoordinate               --outFileNamePrefix results/star/{wildcards.sample}/{wildcards.sample}.               {params.extra} > {log} 2>&1
+        else
+            STAR               --genomeDir results/reference/star_index               --readFilesIn {input.r1}               --readFilesCommand zcat               --runThreadN {threads}               --outSAMtype BAM SortedByCoordinate               --outFileNamePrefix results/star/{wildcards.sample}/{wildcards.sample}.               {params.extra} > {log} 2>&1
+        fi
+        samtools index {output.bam}
+        """
+
+rule samtools_qc:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam"
+    output:
+        flagstat="results/qc/samtools/{sample}.flagstat.txt",
+        idxstats="results/qc/samtools/{sample}.idxstats.txt",
+        stats="results/qc/samtools/{sample}.stats.txt"
+    log: "logs/samtools_qc/{sample}.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/qc/samtools logs/samtools_qc
+        samtools flagstat {input.bam} > {output.flagstat} 2>> {log}
+        samtools idxstats {input.bam} > {output.idxstats} 2>> {log}
+        samtools stats {input.bam} > {output.stats} 2>> {log}
+        """
+
+rule bigwig:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam"
+    output: bw="results/signal/{sample}.bw"
+    log: "logs/bamcoverage/{sample}.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["bamcoverage_threads"]
+    params: bin_size=config["signal"]["bin_size"], norm=config["signal"]["normalization"]
+    shell:
+        """
+        mkdir -p results/signal logs/bamcoverage
+        bamCoverage           -b {input.bam}           -o {output.bw}           --binSize {params.bin_size}           --normalizeUsing {params.norm}           -p {threads} > {log} 2>&1
+        """
+
+rule infer_experiment:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.infer_experiment.txt"
+    log: "logs/rseqc/{sample}.infer_experiment.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/qc/rseqc logs/rseqc
+        infer_experiment.py -i {input.bam} -r {input.bed} > {output} 2> {log}
+        """
+
+rule read_distribution:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.read_distribution.txt"
+    log: "logs/rseqc/{sample}.read_distribution.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        read_distribution.py -i {input.bam} -r {input.bed} > {output} 2> {log}
+        """
+
+rule gene_body_coverage:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.geneBodyCoverage.txt"
+    log: "logs/rseqc/{sample}.geneBodyCoverage.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        geneBody_coverage.py -i {input.bam} -r {input.bed} -o results/qc/rseqc/{wildcards.sample}.geneBodyCoverage > {log} 2>&1
+        """
+
+rule junction_annotation:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.junction_annotation.txt"
+    log: "logs/rseqc/{sample}.junction_annotation.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        junction_annotation.py -i {input.bam} -r {input.bed} -o results/qc/rseqc/{wildcards.sample}.junction_annotation > {log} 2>&1
+        """
+
+rule junction_saturation:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.junction_saturation.r"
+    log: "logs/rseqc/{sample}.junction_saturation.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        junction_saturation.py -i {input.bam} -r {input.bed} -o results/qc/rseqc/{wildcards.sample}.junction_saturation > {log} 2>&1
+        """
+
+rule tin:
+    input: bam="results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", bed=config["reference"]["rseqc_bed"]
+    output: "results/qc/rseqc/{sample}.tin.xls"
+    log: "logs/rseqc/{sample}.tin.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        tin.py -i {input.bam} -r {input.bed} -o results/qc/rseqc/{wildcards.sample}.tin > {log} 2>&1
+        """
+
+# FeatureCounts is retained for compatibility and orthogonal checking.
+# 2017 note: raw overlap counting was often the center of the workflow.
+# 2026 choice: we keep it, but we demote it from unquestioned default to deliberate
+# compatibility layer. It is valuable for cross-checking, legacy comparability, and
+# workflows that explicitly require alignment-derived counts; it is not here because
+# we believe transcript-aware quantification was a historical mistake.
+rule featurecounts:
+    input:
+        gtf=config["reference"]["gtf"],
+        bams=expand("results/star/{sample}/{sample}.Aligned.sortedByCoord.out.bam", sample=ALL_SAMPLES)
+    output: "results/featurecounts/gene_counts.txt"
+    log: "logs/featurecounts/gene_counts.log"
+    conda: "envs/core.yaml"
+    threads: config["resources"]["featurecounts_threads"]
+    params: stranded=config["featurecounts"]["strandedness"]
+    shell:
+        """
+        mkdir -p results/featurecounts logs/featurecounts
+        featureCounts           -T {threads}           -a {input.gtf}           -o {output}           -t exon           -g gene_id           -s {params.stranded}           {input.bams} > {log} 2>&1
+        """
+
+# Summarize transcript-level estimates to transcript and gene matrices.
+# 2017 note: gene-level matrices were often produced directly, with transcript-level
+# structure discarded early.
+# 2026 choice: hold onto transcript-level evidence as long as possible, then perform
+# tximport-based summarization so gene-level inference benefits from transcript usage
+# and length correction rather than pretending every gene behaves like one isoform.
+rule tximport:
+    input:
+        samples=config["samples"],
+        tx2gene=config["reference"]["tx2gene"],
+        quants=expand("results/salmon/{sample}/quant.sf", sample=ALL_SAMPLES)
+    output:
+        "results/tximport/transcript_counts.tsv",
+        "results/tximport/transcript_tpm.tsv",
+        "results/tximport/gene_counts.tsv",
+        "results/tximport/gene_tpm.tsv"
+    log: "logs/tximport/tximport.log"
+    conda: "envs/r.yaml"
+    shell:
+        """
+        mkdir -p results/tximport logs/tximport
+        Rscript scripts/tximport_matrix.R {input.samples} {input.tx2gene} results/salmon results/tximport > {log} 2>&1
+        """
+
+rule deseq2:
+    input:
+        samples=config["samples"],
+        tx2gene=config["reference"]["tx2gene"],
+        contrasts=config["contrasts"],
+        quants=expand("results/salmon/{sample}/quant.sf", sample=ALL_SAMPLES)
+    output:
+        expand("results/deseq2/{contrast}.results.tsv", contrast=ALL_CONTRASTS),
+        expand("results/deseq2/{contrast}.lfcshrink.tsv", contrast=ALL_CONTRASTS)
+    log: "logs/deseq2/rnaseq.log"
+    conda: "envs/r.yaml"
+    shell:
+        """
+        mkdir -p results/deseq2 logs/deseq2
+        Rscript scripts/run_deseq2_tximport.R {input.samples} {input.tx2gene} {input.contrasts} results/salmon results/deseq2 > {log} 2>&1
+        """
+
+# Final report aggregator.
+# 2017 note: QC often existed, but it lived as scattered artifacts that people only
+# opened after something went wrong.
+# 2026 choice: MultiQC is mandatory because production RNA-seq review should surface
+# trimming, alignment, quantification, and RNA-specific QC in one place before anyone
+# starts over-interpreting a volcano plot.
+rule multiqc:
+    input:
+        expand("results/qc/fastqc_raw/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastqc_trimmed/{sample}", sample=ALL_SAMPLES),
+        expand("results/qc/fastp/{sample}.json", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.flagstat.txt", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.idxstats.txt", sample=ALL_SAMPLES),
+        expand("results/qc/samtools/{sample}.stats.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.infer_experiment.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.read_distribution.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.geneBodyCoverage.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.junction_annotation.txt", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.junction_saturation.r", sample=ALL_SAMPLES),
+        expand("results/qc/rseqc/{sample}.tin.xls", sample=ALL_SAMPLES),
+        expand("results/salmon/{sample}/quant.sf", sample=ALL_SAMPLES),
+        "results/featurecounts/gene_counts.txt"
+    output: "results/multiqc/multiqc_report.html"
+    log: "logs/multiqc/rnaseq.log"
+    conda: "envs/core.yaml"
+    shell:
+        """
+        mkdir -p results/multiqc logs/multiqc
+        multiqc . -o results/multiqc > {log} 2>&1
+        """

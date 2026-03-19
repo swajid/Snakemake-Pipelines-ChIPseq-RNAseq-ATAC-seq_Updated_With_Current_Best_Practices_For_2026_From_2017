@@ -1,0 +1,35 @@
+samples: "samples.tsv"
+contrasts: "contrasts.tsv"
+
+reference:
+  genome_fasta: "/path/to/genome.fa"
+  gtf: "/path/to/annotation.gtf"
+  salmon_transcript_fasta: "/path/to/transcripts.fa"
+  tx2gene: "/path/to/tx2gene.tsv"
+  rseqc_bed: "/path/to/rseqc.bed"
+  effective_genome_size: 2913022398
+
+fastp:
+  detect_adapter_for_pe: true
+  trim_poly_g: true
+  qualified_quality_phred: 20
+  length_required: 30
+
+star:
+  sjdb_overhang: 149
+  extra: "--twopassMode Basic"
+
+featurecounts:
+  strandedness: 0   # 0 unstranded, 1 stranded, 2 reversely stranded
+
+signal:
+  bin_size: 10
+  normalization: "CPM"
+
+resources:
+  fastqc_threads: 4
+  fastp_threads: 8
+  salmon_threads: 8
+  star_threads: 16
+  bamcoverage_threads: 8
+  featurecounts_threads: 8

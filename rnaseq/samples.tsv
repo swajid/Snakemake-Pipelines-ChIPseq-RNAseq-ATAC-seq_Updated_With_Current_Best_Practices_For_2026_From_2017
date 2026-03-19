@@ -1,0 +1,5 @@
+sample	condition	replicate	batch	fastq_1	fastq_2
+rna_ctrl_rep1	control	1	batch1	/path/to/rna_ctrl_rep1_R1.fastq.gz	/path/to/rna_ctrl_rep1_R2.fastq.gz
+rna_ctrl_rep2	control	2	batch1	/path/to/rna_ctrl_rep2_R1.fastq.gz	/path/to/rna_ctrl_rep2_R2.fastq.gz
+rna_treat_rep1	treated	1	batch1	/path/to/rna_treat_rep1_R1.fastq.gz	/path/to/rna_treat_rep1_R2.fastq.gz
+rna_treat_rep2	treated	2	batch1	/path/to/rna_treat_rep2_R1.fastq.gz	/path/to/rna_treat_rep2_R2.fastq.gz

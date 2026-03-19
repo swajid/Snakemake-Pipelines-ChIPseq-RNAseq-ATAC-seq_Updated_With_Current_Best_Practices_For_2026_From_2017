@@ -1,0 +1,5 @@
+sample	condition	replicate	fastq_1	fastq_2
+atac_ctrl_rep1	control	1	/path/to/atac_ctrl_rep1_R1.fastq.gz	/path/to/atac_ctrl_rep1_R2.fastq.gz
+atac_ctrl_rep2	control	2	/path/to/atac_ctrl_rep2_R1.fastq.gz	/path/to/atac_ctrl_rep2_R2.fastq.gz
+atac_treat_rep1	treated	1	/path/to/atac_treat_rep1_R1.fastq.gz	/path/to/atac_treat_rep1_R2.fastq.gz
+atac_treat_rep2	treated	2	/path/to/atac_treat_rep2_R1.fastq.gz	/path/to/atac_treat_rep2_R2.fastq.gz

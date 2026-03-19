@@ -1,0 +1,9 @@
+sample	condition	replicate	fastq_1	fastq_2	control	peak_mode
+tfA_rep1	treated	1	/path/to/tfA_rep1_R1.fastq.gz	/path/to/tfA_rep1_R2.fastq.gz	input_treated_rep1	narrow
+tfA_rep2	treated	2	/path/to/tfA_rep2_R1.fastq.gz	/path/to/tfA_rep2_R2.fastq.gz	input_treated_rep2	narrow
+input_treated_rep1	treated_input	1	/path/to/input_treated_rep1_R1.fastq.gz	/path/to/input_treated_rep1_R2.fastq.gz		narrow
+input_treated_rep2	treated_input	2	/path/to/input_treated_rep2_R1.fastq.gz	/path/to/input_treated_rep2_R2.fastq.gz		narrow
+tfA_ctrl_rep1	control	1	/path/to/tfA_ctrl_rep1_R1.fastq.gz	/path/to/tfA_ctrl_rep1_R2.fastq.gz	input_ctrl_rep1	narrow
+tfA_ctrl_rep2	control	2	/path/to/tfA_ctrl_rep2_R1.fastq.gz	/path/to/tfA_ctrl_rep2_R2.fastq.gz	input_ctrl_rep2	narrow
+input_ctrl_rep1	control_input	1	/path/to/input_ctrl_rep1_R1.fastq.gz	/path/to/input_ctrl_rep1_R2.fastq.gz		narrow
+input_ctrl_rep2	control_input	2	/path/to/input_ctrl_rep2_R1.fastq.gz	/path/to/input_ctrl_rep2_R2.fastq.gz		narrow
